@@ -41,8 +41,9 @@ function New-RjRbBlobSasToken {
         [Parameter(Mandatory = $true)][datetime] $ExpiryTime
     )
 
-    $startTime = (Get-Date).ToUniversalTime().AddMinutes(-5).ToString("yyyy-MM-ddTHH:mm:ssZ")
-    $expiryStr = $ExpiryTime.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    # InvariantCulture: ':' in a format string is the culture's time separator ('.' in e.g. fi-FI or da-DK)
+    $startTime = (Get-Date).ToUniversalTime().AddMinutes(-5).ToString("yyyy-MM-ddTHH:mm:ssZ", [System.Globalization.CultureInfo]::InvariantCulture)
+    $expiryStr = $ExpiryTime.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", [System.Globalization.CultureInfo]::InvariantCulture)
     $permissions = "r"
     $signedVersion = "2023-11-03"
     $signedResource = "b"
@@ -99,7 +100,8 @@ function Publish-RjRbFilesToStorageContainer {
         Target storage account name.
 
         .PARAMETER SubscriptionId
-        Optional Azure subscription ID. Sets context before storage operations.
+        Optional Azure subscription ID. Sets context before storage operations; throws when the
+        subscription cannot be selected, instead of continuing in the default subscription.
 
         .PARAMETER LinkExpiryDays
         SAS link validity in days (default 6, range 1-3650).
@@ -135,8 +137,9 @@ function Publish-RjRbFilesToStorageContainer {
         throw "Publish-RjRbFilesToStorageContainer requires the 'Az.Accounts' module. Add `#Requires -Modules @{ModuleName = 'Az.Accounts'; ModuleVersion = '5.3.4'}` to the calling runbook."
     }
 
+    # -LiteralPath: names like 'report[2026].csv' are no wildcard patterns
     foreach ($p in $FilePaths) {
-        if (-not (Test-Path -Path $p -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
             throw "File '$p' was not found."
         }
     }
@@ -145,9 +148,26 @@ function Publish-RjRbFilesToStorageContainer {
     if ((-not $azContext) -or (-not $azContext.Account)) {
         Connect-RjRbAzAccount
     }
-    if ($SubscriptionId) { Set-AzContext -Subscription $SubscriptionId | Out-Null }
+    if ($SubscriptionId) {
+        # Set-AzContext reports an unknown or inaccessible subscription as a statement-terminating error; without
+        # -ErrorAction Stop a caller outside try/catch would continue in the default subscription.
+        try {
+            Set-AzContext -Subscription $SubscriptionId -ErrorAction Stop | Out-Null
+        }
+        catch {
+            throw "Could not select subscription '$SubscriptionId' for storage account '$StorageAccountName': $($_.Exception.Message) Check the SubscriptionId setting and that the managed identity has a role in that subscription."
+        }
+    }
 
-    $effectiveSubscriptionId = (Get-AzContext).Subscription.Id
+    $currentAzContext = Get-AzContext
+    $effectiveSubscription = if ($currentAzContext) { $currentAzContext.Subscription } else { $null }
+    if (-not $effectiveSubscription) {
+        throw "The Azure sign-in has no subscription, so storage account '$StorageAccountName' cannot be reached. Give the managed identity a role on the storage account, and set SubscriptionId when the storage account is in another subscription."
+    }
+    if ($SubscriptionId -and $SubscriptionId -ne $effectiveSubscription.Id -and $SubscriptionId -ne $effectiveSubscription.Name) {
+        throw "Could not select subscription '$SubscriptionId' for storage account '$StorageAccountName': the active subscription is '$($effectiveSubscription.Id)'."
+    }
+    $effectiveSubscriptionId = $effectiveSubscription.Id
     $armPath = "/subscriptions/$effectiveSubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.Storage/storageAccounts/$StorageAccountName/listKeys?api-version=2023-05-01"
     $keysResponse = Invoke-AzRestMethod -Path $armPath -Method POST
     if ($keysResponse.StatusCode -ne 200) {
@@ -194,7 +214,8 @@ function Publish-RjRbFilesToStorageContainer {
             $blobName = "$prefix-$blobName"
         }
 
-        $fileBytes = [System.IO.File]::ReadAllBytes($filePath)
+        # [System.IO.File] resolves relative paths against the process directory, not the PowerShell location
+        $fileBytes = [System.IO.File]::ReadAllBytes($PSCmdlet.GetUnresolvedProviderPathFromPSPath($filePath))
         $contentLength = $fileBytes.Length
 
         $dateStr = [DateTime]::UtcNow.ToString("R")

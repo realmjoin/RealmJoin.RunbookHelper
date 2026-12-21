@@ -119,11 +119,22 @@ function Export-RjRbXlsx {
 
         function ConvertTo-XlsxXmlText {
             param([string]$Text)
-            # Strip control characters that are invalid in XML 1.0 (keep tab/LF/CR), then escape
+            # Strip characters that are invalid in XML 1.0 (control characters except tab/LF/CR, U+FFFE/U+FFFF and
+            # unpaired surrogates; valid surrogate pairs such as emoji are kept), then escape
             $sb = [System.Text.StringBuilder]::new($Text.Length)
-            foreach ($ch in $Text.ToCharArray()) {
+            for ($i = 0; $i -lt $Text.Length; $i++) {
+                $ch = $Text[$i]
                 $code = [int]$ch
                 if ($code -lt 32 -and $code -ne 9 -and $code -ne 10 -and $code -ne 13) { continue }
+                if ($code -eq 0xFFFE -or $code -eq 0xFFFF) { continue }
+                if ([char]::IsHighSurrogate($ch)) {
+                    if ($i + 1 -lt $Text.Length -and [char]::IsLowSurrogate($Text[$i + 1])) {
+                        [void]$sb.Append($ch).Append($Text[$i + 1])
+                        $i++
+                    }
+                    continue
+                }
+                if ([char]::IsLowSurrogate($ch)) { continue }
                 switch ($ch) {
                     '&' { [void]$sb.Append('&amp;') }
                     '<' { [void]$sb.Append('&lt;') }
@@ -133,6 +144,17 @@ function Export-RjRbXlsx {
                 }
             }
             $sb.ToString()
+        }
+
+        function Limit-XlsxCellText {
+            param([string]$Text)
+            # Excel cells hold at most 32,767 characters; a longer text makes Excel repair the workbook
+            $maxLength = 32767
+            if ($Text.Length -le $maxLength) { return $Text }
+            $marker = '... [truncated]'
+            $cut = $maxLength - $marker.Length
+            if ([char]::IsHighSurrogate($Text[$cut - 1])) { $cut-- }
+            $Text.Substring(0, $cut) + $marker
         }
 
         function ConvertTo-XlsxColumnName {
@@ -150,7 +172,9 @@ function Export-RjRbXlsx {
             param([string]$Name, [int]$Number, [System.Collections.Generic.HashSet[string]]$Used)
             $clean = ($Name -replace '[\[\]:*?/\\]', ' ').Trim().Trim("'")
             if (-not $clean) { $clean = "Sheet$Number" }
-            if ($clean.Length -gt 31) { $clean = $clean.Substring(0, 31).Trim() }
+            # Excel rejects a sheet name that ends with an apostrophe, also after the cut at 31 characters
+            if ($clean.Length -gt 31) { $clean = ($clean.Substring(0, 31) -replace "[\s']+$", '').Trim() }
+            if (-not $clean) { $clean = "Sheet$Number" }
             $candidate = $clean
             $suffix = 2
             while (-not $Used.Add($candidate)) {
@@ -344,7 +368,7 @@ function Export-RjRbXlsx {
 
                     # Cover sheet: title + label/value rows, no table, no grid lines
                     if ($sheetDefs[$s - 1].IsCover) {
-                        $coverTitle = if ($CoverSheet.Contains('Title')) { [string]$CoverSheet['Title'] } else { 'Report' }
+                        $coverTitle = if ($CoverSheet.Contains('Title')) { Limit-XlsxCellText ([string]$CoverSheet['Title']) } else { 'Report' }
                         $coverKeys = @($CoverSheet.Keys | Where-Object { [string]$_ -ne 'Title' })
                         $cover = [System.Text.StringBuilder]::new()
                         [void]$cover.Append("$xmlDecl<worksheet xmlns=""$mainNs"" xmlns:r=""$relNs"">")
@@ -360,7 +384,7 @@ function Export-RjRbXlsx {
                         foreach ($coverKey in $coverKeys) {
                             $coverRow++
                             $labelXml = ConvertTo-XlsxXmlText ([string]$coverKey)
-                            $valueXml = ConvertTo-XlsxXmlText ([string]$CoverSheet[$coverKey])
+                            $valueXml = ConvertTo-XlsxXmlText (Limit-XlsxCellText ([string]$CoverSheet[$coverKey]))
                             [void]$cover.Append("<row r=""$coverRow"" ht=""20"" customHeight=""1""><c r=""B$coverRow"" s=""8"" t=""inlineStr""><is><t>$labelXml</t></is></c><c r=""C$coverRow"" t=""inlineStr""><is><t>$valueXml</t></is></c></row>")
                         }
                         [void]$cover.Append('</sheetData></worksheet>')
@@ -373,12 +397,17 @@ function Export-RjRbXlsx {
                         throw "Export-RjRbXlsx: worksheet '$($sheetNames[$s - 1])' has $($rows.Count) rows - the xlsx limit is $maxDataRows data rows."
                     }
 
-                    # Header names from the property order of the first object, deduplicated (table columns must be unique and non-empty)
+                    # Header names from the property order of the first object, deduplicated (table columns must be unique and non-empty).
+                    # Objects without any property (e.g. [pscustomobject]@{}) are skipped as header source.
                     $headers = @()
-                    if ($rows.Count -gt 0) {
+                    $headerSource = $null
+                    foreach ($candidateRow in $rows) {
+                        if (@($candidateRow.PSObject.Properties).Count -gt 0) { $headerSource = $candidateRow; break }
+                    }
+                    if ($null -ne $headerSource) {
                         $seenHeaders = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
                         $col = 0
-                        foreach ($prop in $rows[0].PSObject.Properties.Name) {
+                        foreach ($prop in @($headerSource.PSObject.Properties | ForEach-Object { $_.Name })) {
                             $col++
                             $name = if ([string]::IsNullOrWhiteSpace($prop)) { "Column$col" } else { $prop }
                             $suffix = 2
@@ -401,7 +430,7 @@ function Export-RjRbXlsx {
                     [void]$contentTypes.Append("<Override PartName=""/xl/tables/table$s.xml"" ContentType=""application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml""/>")
 
                     $colCount = $headers.Count
-                    $propNames = @($rows[0].PSObject.Properties.Name)
+                    $propNames = @($headerSource.PSObject.Properties | ForEach-Object { $_.Name })
                     $colNames = @(1..$colCount | ForEach-Object { ConvertTo-XlsxColumnName $_ })
                     $lastColName = $colNames[$colCount - 1]
                     $lastRow = $rows.Count + 1
@@ -430,7 +459,8 @@ function Export-RjRbXlsx {
                             # DateTimeOffset (e.g. from Graph SDK models) is treated like DateTime, normalized to UTC
                             if ($value -is [System.DateTimeOffset]) { $value = $value.UtcDateTime }
 
-                            $typeCode = if ($value -is [string]) { [System.TypeCode]::String } else { [System.Type]::GetTypeCode($value.GetType()) }
+                            # Enums are written as their name: GetTypeCode would return the underlying integer type
+                            $typeCode = if ($value -is [string] -or $value -is [enum]) { [System.TypeCode]::String } else { [System.Type]::GetTypeCode($value.GetType()) }
 
                             if ($value -is [datetime]) {
                                 $dateCell = New-XlsxDateCell -Value $value -CellRef $cellRef -Invariant $invariant
@@ -465,6 +495,7 @@ function Export-RjRbXlsx {
                                 $text = if ($value -is [string]) { $value }
                                 elseif ($value -is [System.Collections.IEnumerable]) { @($value | ForEach-Object { [string]$_ }) -join '; ' }
                                 else { [string]$value }
+                                $text = Limit-XlsxCellText $text
 
                                 $parsedDate = [datetime]::MinValue
                                 if ($isoDateRegex.IsMatch($text) -and [datetime]::TryParse($text, $invariant,
@@ -477,7 +508,9 @@ function Export-RjRbXlsx {
                                 else {
                                     $escaped = ConvertTo-XlsxXmlText $text
                                     $preserve = if ($text -match '^\s|\s$') { ' xml:space="preserve"' } else { '' }
+                                    # Excel limits: 65,530 hyperlinks per worksheet, 2,079 characters per URL - beyond that plain text
                                     $isUrl = (-not $NoHyperlink) -and $text -match '^https?://' -and
+                                        $text.Length -le 2079 -and $hyperlinks.Count -lt 65530 -and
                                         [System.Uri]::IsWellFormedUriString($text, [System.UriKind]::Absolute)
                                     if ($isUrl) {
                                         # Optional friendly display text per column; the link target stays the full URL
@@ -541,7 +574,7 @@ function Export-RjRbXlsx {
                     if (($HighlightRules -or $DataBarColumns) -and $rows.Count -gt 0) {
                         $dxfIds = @{ 'green' = 0; 'red' = 1; 'yellow' = 2 }
                         $priority = 1
-                        foreach ($rule in @($HighlightRules)) {
+                        foreach ($rule in @($HighlightRules | Where-Object { $null -ne $_ })) {
                             $ruleColumn = [string](Get-XlsxRuleProperty -Rule $rule -Name 'Column')
                             $ruleColor = [string](Get-XlsxRuleProperty -Rule $rule -Name 'Color')
                             $colIndex = Find-XlsxColumnIndex -Headers $headers -Name $ruleColumn
@@ -552,13 +585,14 @@ function Export-RjRbXlsx {
                                 continue
                             }
                             $colName = $colNames[$colIndex]
-                            $escapedValue = ConvertTo-XlsxXmlText ([string](Get-XlsxRuleProperty -Rule $rule -Name 'Value'))
+                            # The value becomes an Excel string literal: double quotes inside it are doubled
+                            $escapedValue = ConvertTo-XlsxXmlText (([string](Get-XlsxRuleProperty -Rule $rule -Name 'Value')) -replace '"', '""')
                             [void]$sheet.Append("<conditionalFormatting sqref=""${colName}2:$colName$lastRow"">")
                             [void]$sheet.Append("<cfRule type=""cellIs"" dxfId=""$($dxfIds[$colorKey])"" priority=""$priority"" operator=""equal""><formula>&quot;$escapedValue&quot;</formula></cfRule>")
                             [void]$sheet.Append('</conditionalFormatting>')
                             $priority++
                         }
-                        foreach ($dataBarColumn in @($DataBarColumns)) {
+                        foreach ($dataBarColumn in @($DataBarColumns | Where-Object { $null -ne $_ })) {
                             $colIndex = Find-XlsxColumnIndex -Headers $headers -Name ([string]$dataBarColumn)
                             if ($colIndex -lt 0) { continue }
                             $colName = $colNames[$colIndex]
