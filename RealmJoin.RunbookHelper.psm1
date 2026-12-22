@@ -41,3 +41,4 @@ else {
 . $PSScriptRoot\FileReport.ps1
 . $PSScriptRoot\ExcelReport.ps1
 . $PSScriptRoot\KeyVault.ps1
+. $PSScriptRoot\PrivilegedAccess.ps1

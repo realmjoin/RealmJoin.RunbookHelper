@@ -2,7 +2,7 @@
 
 @{
     RootModule        = 'RealmJoin.RunbookHelper.psm1'
-    ModuleVersion     = '0.8.10'
+    ModuleVersion     = '0.8.11'
     GUID              = '50c59179-6cb8-4968-bf76-e7de04f02957'
     Author            = 'glueckkanja AG'
     CompanyName       = 'glueckkanja AG'
@@ -18,9 +18,10 @@
         'Connect-RjRbAzAccount', 'Connect-RjRbAzureAD', 'Get-RjRbAzureADTenantDetail', 'Connect-RjRbExchangeOnline',
         'Connect-RjRbGraph', 'Connect-RjRbDefenderATP', 'Send-RjRbReportEmail',
         'ConvertFrom-RjRbMarkdownToHtml', 'Get-RjRbReportEmailBody', 'Resolve-RjRbImageSource',
-        'Get-RjRbBrandingMailParams', 'Invoke-RjRbGraphBatch',
+        'Get-RjRbBrandingMailParams', 'Invoke-RjRbGraphBatch', 'Get-RjRbGraphPagedResult', 'Get-RjRbGraphError', 'Write-RjRbTerminatingError',
         'Publish-RjRbFilesToStorageContainer', 'Export-RjRbXlsx',
-        'Publish-RjRbKeyVaultSecret', 'Publish-RjRbKeyVaultKey', 'Publish-RjRbKeyVaultCertificate'
+        'Publish-RjRbKeyVaultSecret', 'Publish-RjRbKeyVaultKey', 'Publish-RjRbKeyVaultCertificate',
+        'Get-RjRbPrivilegedAccountReason', 'Assert-RjRbPrivilegedOperator'
     )
     CmdletsToExport   = @()
     AliasesToExport   = @('Use-RJInterface', 'Send-RjReportEmail')
@@ -41,6 +42,7 @@
         'ExcelReport.ps1',
         'KeyVault.ps1',
         'Rest.ps1',
+        'PrivilegedAccess.ps1',
         'Assets\Header.png',
         'Assets\Footer.png'
     )

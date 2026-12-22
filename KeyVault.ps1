@@ -158,7 +158,8 @@ function New-RjRbKvEffectiveTag {
 # principals. Object ids are used as-is without a directory lookup.
 function Resolve-RjRbKvReader {
     param(
-        [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]] $ReaderUsers
+        # An empty optional portal parameter arrives as '' or $null and means "no readers"
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][AllowEmptyString()][AllowNull()][string[]] $ReaderUsers
     )
 
     # Allow comma/semicolon/newline separated values inside each array element, too.
@@ -250,7 +251,8 @@ function Resolve-RjRbKvReader {
 # summary. Shared by all three publish functions so the resolve/log/dedupe logic lives once.
 function Get-RjRbKvReader {
     param(
-        [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]] $ReaderUsers
+        # An empty optional portal parameter arrives as '' or $null and means "no readers"
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][AllowEmptyString()][AllowNull()][string[]] $ReaderUsers
     )
 
     $readers = @(Resolve-RjRbKvReader -ReaderUsers $ReaderUsers)

@@ -83,7 +83,9 @@ function Resolve-RjRbImageSource {
         throw "Image file not found: $Path"
     }
 
-    $bytes = [IO.File]::ReadAllBytes($Path)
+    # .NET resolves a relative path against the process directory, not against the
+    # PowerShell location the caller sees.
+    $bytes = [IO.File]::ReadAllBytes($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path))
 
     # Detect the actual image format from the file signature; the extension may lie.
     $contentType = $null
@@ -239,6 +241,14 @@ function ConvertFrom-RjRbMarkdownToHtml {
     }
 
     $MarkdownText = $MarkdownText.Trim()
+
+    # Every internal placeholder below is built from the section sign. A section sign
+    # in the input could otherwise spell a placeholder - '§ESCAPED§60§' turned into a
+    # raw '<' even inside code spans, '§CODEBLOCK§0§' copied a code block, and an
+    # unknown '§INLINECODE§n§' in a table row threw. Input section signs therefore
+    # wait as a private-use stand-in until the very end, where they are put back.
+    $sectionSignStandIn = [string][char]0xE0A7
+    $MarkdownText = $MarkdownText.Replace([string][char]0xA7, $sectionSignStandIn)
     $html = $MarkdownText
 
     # Normalize line endings to \n only (remove \r)
@@ -396,9 +406,20 @@ function ConvertFrom-RjRbMarkdownToHtml {
     # space-before/after and overshoots.
     $html = $html -replace '(?m)^#\s*(.+)$', '<h1 style="color:#111827;border-bottom:2px solid #111827;padding-bottom:12px;margin-bottom:15px;mso-margin-top-alt:0;font-size:26px;font-weight:800;">$1</h1><!--[if mso]><div style="line-height:15px;font-size:0;mso-line-height-rule:exactly;">&nbsp;</div><![endif]-->'
 
-    # Bold and Italic (limit to single line to prevent backtracking)
-    $html = $html -replace '\*\*([^\n\r*]+)\*\*', '<strong>$1</strong>'
-    $html = $html -replace '\*([^\n\r*]+)\*', '<em>$1</em>'
+    # Bold and Italic (limit to single line to prevent backtracking). As in CommonMark,
+    # no whitespace directly inside the delimiters. In a table row (the same test as the
+    # table processing below) emphasis never crosses a cell border:
+    # '| https://*.contoso.com | *.tmp |' keeps both asterisks instead of opening <em>
+    # in one cell and closing it in the next. Outside tables '**A | B**' stays bold.
+    $emphasisLines = $html -split "`n"
+    for ($e = 0; $e -lt $emphasisLines.Count; $e++) {
+        $emphasisLine = $emphasisLines[$e]
+        if ($emphasisLine.IndexOf('*') -lt 0) { continue }
+        $emphasisText = if ($emphasisLine -match '^\|.*\|$') { '[^\n\r*|]' } else { '[^\n\r*]' }
+        $emphasisLine = $emphasisLine -replace "\*\*(?!\s)($emphasisText+)(?<!\s)\*\*", '<strong>$1</strong>'
+        $emphasisLines[$e] = $emphasisLine -replace "\*(?!\s)($emphasisText+)(?<!\s)\*", '<em>$1</em>'
+    }
+    $html = $emphasisLines -join "`n"
     $html = $html -replace '~~([^\n\r~]+)~~', '<span style="text-decoration:line-through;">$1</span>'
 
     # Explicit line breaks may by forced with <br>, <br/> or <br />
@@ -931,11 +952,27 @@ function ConvertFrom-RjRbMarkdownToHtml {
     # Final safety escaping
     $html = $html -replace '&(?![a-zA-Z]{2,8};)(?!#[0-9]{1,7};)(?!#x[0-9a-fA-F]{1,6};)', '&amp;'
 
+    # Button rows go back BEFORE the escapes are resolved: their labels and URLs
+    # carry §ESCAPED§ markers too, which used to reach the reader verbatim
+    # ('Approve §ESCAPED§42§now§ESCAPED§42§').
+    for ($i = 0; $i -lt $buttonRows.Count; $i++) {
+        $html = $html.Replace("§BUTTONROW§$i§", $buttonRows[$i])
+    }
+
     # Restore escaped Markdown characters. Outside code the backslash was markup
-    # and is dropped; '\*' renders as a literal '*'.
+    # and is dropped; '\*' renders as a literal '*'. An escaped character means the
+    # literal character, so the HTML-significant ones come back as entities: a raw
+    # '<' from '\<UserPrincipalName\>' would open a tag and the word would vanish.
     $html = [regex]::Replace($html, '§ESCAPED§(\d+)§', {
         param($m)
-        [string][char][int]$m.Groups[1].Value
+        $ch = [string][char][int]$m.Groups[1].Value
+        switch ($ch) {
+            '<' { '&lt;' }
+            '>' { '&gt;' }
+            '&' { '&amp;' }
+            '"' { '&quot;' }
+            default { $ch }
+        }
     })
 
     # Restore protected blocks from placeholders. String.Replace, NOT -replace:
@@ -951,13 +988,19 @@ function ConvertFrom-RjRbMarkdownToHtml {
     # 'HKLM:§ESCAPED§S§ESCAPED§OFTWARE'.
     # Inside code the backslash is content, not markup (CommonMark does not
     # process escapes in code spans), so it is put back - except for '|', which
-    # GFM does treat as escapable inside a table cell even within code.
+    # GFM does treat as escapable inside a table cell even within code. The code
+    # content is already HTML-escaped, so '<', '>' and '&' come back as entities.
     $restoreEscapes = {
         param([string]$Fragment)
         return [regex]::Replace($Fragment, '§ESCAPED§(\d+)§', {
             param($m)
             $ch = [char][int]$m.Groups[1].Value
             if ($ch -eq '|') { return '|' }
+            switch ([string]$ch) {
+                '<' { return '\&lt;' }
+                '>' { return '\&gt;' }
+                '&' { return '\&amp;' }
+            }
             return '\' + $ch
         })
     }
@@ -968,10 +1011,6 @@ function ConvertFrom-RjRbMarkdownToHtml {
 
     for ($i = 0; $i -lt $codeBlocks.Count; $i++) {
         $html = $html.Replace("§CODEBLOCK§$i§", (& $restoreEscapes $codeBlocks[$i]))
-    }
-
-    for ($i = 0; $i -lt $buttonRows.Count; $i++) {
-        $html = $html.Replace("§BUTTONROW§$i§", $buttonRows[$i])
     }
 
     # Final width safety net for everything OUTSIDE data tables and code blocks:
@@ -1010,6 +1049,9 @@ function ConvertFrom-RjRbMarkdownToHtml {
     }
     $html = -join $guarded
 
+    # Last step: the section signs of the input (see the stand-in at the top).
+    $html = $html.Replace($sectionSignStandIn, [string][char]0xA7)
+
     return $html
 }
 
@@ -1041,7 +1083,7 @@ function Get-RjRbReportEmailBody {
         Optional report version string rendered in the tenant information box.
 
         .PARAMETER IncludeTenantInfo
-        If set, includes the tenant information box in the email body, showing the TenantDisplayName and ReportVersion values.
+        If set, includes the tenant information box in the email body, showing the TenantDisplayName and ReportVersion values. The box is left out when both are empty.
 
         .PARAMETER IncludeHeader
         If set, includes the RealmJoin-branded header in the email body.
@@ -1114,6 +1156,9 @@ function Get-RjRbReportEmailBody {
     if (-not $Attachments) {
         $Attachments = @()
     }
+
+    # Without a tenant name and a report version the box would stay empty
+    $showTenantInfo = $IncludeTenantInfo -and (-not [string]::IsNullOrEmpty($TenantDisplayName) -or -not [string]::IsNullOrEmpty($ReportVersion))
 
     # === MSO CARD GEOMETRY =====================================================
     # For Outlook Classic the card is an outer 750px table holding ONE cell, and
@@ -1742,7 +1787,7 @@ function Get-RjRbReportEmailBody {
 
             $($HtmlContent)
 
-            $(if ($IncludeTenantInfo) {
+            $(if ($showTenantInfo) {
                 @"
             <!--[if mso]>
             <table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" style="margin-top:32px;width:100%;table-layout:fixed;border-collapse:collapse;"><tr>
@@ -1755,19 +1800,19 @@ function Get-RjRbReportEmailBody {
 "@
             })
 
-            $(if ($IncludeTenantInfo -and -not [string]::IsNullOrEmpty($TenantDisplayName)) {
+            $(if ($showTenantInfo -and -not [string]::IsNullOrEmpty($TenantDisplayName)) {
                     "<strong>Tenant:</strong> $($TenantDisplayName)"
             })
 
-            $(if ($IncludeTenantInfo -and -not [string]::IsNullOrEmpty($TenantDisplayName) -and -not [string]::IsNullOrEmpty($ReportVersion)) {
+            $(if ($showTenantInfo -and -not [string]::IsNullOrEmpty($TenantDisplayName) -and -not [string]::IsNullOrEmpty($ReportVersion)) {
                 "<br>"
             })
             
-            $(if ($IncludeTenantInfo -and -not [string]::IsNullOrEmpty($ReportVersion)) {
-                "<strong>Report Version:</strong> $($ReportVersion)<br><strong>Generated:</strong> $([System.Threading.Thread]::CurrentThread.CurrentCulture = 'en-US'; Get-Date -Format "dddd, MMMM d, yyyy HH:mm")"
+            $(if ($showTenantInfo -and -not [string]::IsNullOrEmpty($ReportVersion)) {
+                "<strong>Report Version:</strong> $($ReportVersion)<br><strong>Generated:</strong> $([DateTime]::UtcNow.ToString('dddd, MMMM d, yyyy HH:mm', [System.Globalization.CultureInfo]::GetCultureInfo('en-US'))) UTC"
             })
             
-            $(if ($IncludeTenantInfo) {
+            $(if ($showTenantInfo) {
                 @'
                 </p>
             <!--[if !mso]><!-->
@@ -2070,14 +2115,22 @@ function Send-RjRbReportEmail {
     )
 
     # Parse and clean email addresses from EmailTo parameter
-    # Split by comma, trim whitespace, remove empty entries
+    # Split by comma or semicolon (the separator Outlook users type), trim whitespace,
+    # remove empty entries
     # Important: Wrap in @() to ensure we always get an array (StrictMode-friendly)
     $emailRecipients = @(
-        $EmailTo -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }
+        $EmailTo -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' }
     )
 
     if ($emailRecipients.Count -eq 0) {
         throw "No valid email recipients found in EmailTo parameter."
+    }
+
+    # A sender with surrounding whitespace (e.g. from a tenant setting) would end up
+    # in the /users/{id}/sendMail path verbatim.
+    $EmailFrom = $EmailFrom.Trim()
+    if ($EmailFrom -eq '') {
+        throw "No valid sender address found in EmailFrom parameter."
     }
 
     Write-RjRbLog -Message "Parsed $($emailRecipients.Count) recipient(s) from EmailTo parameter" -Verbose
@@ -2105,6 +2158,9 @@ function Send-RjRbReportEmail {
     # with the fallback set is attempted. Both paths delegate to a recursive call that
     # carries no fallback parameters, so the recursion depth is always 1.
     $sizeLimitHint = "If the attachments exceed the email size limit, choose a different report file format or enable the download link option (CreateDownloadLink) to deliver the files."
+    # Only a failure that looks like a size problem gets the hint above; a 403 or an
+    # unknown sender must not send the reader off to change the report file format.
+    $sizeErrorPattern = '(?i)\b413\b|too ?large|MessageSizeExceeded|maximum request length|exceeds the maximum'
     $fallbackSet = @($FallbackAttachments | Where-Object { $_ })
     $regularSet = @($Attachments | Where-Object { $_ })
     $hasFallback = ($fallbackSet.Count -gt 0) -and ($regularSet.Count -gt 0)
@@ -2122,7 +2178,7 @@ function Send-RjRbReportEmail {
         # Graph sendMail rejects the whole request at ~4 MB; attachments count
         # base64-encoded (+33%), plus HTML body and inline branding images. Above the
         # raw budget the fallback set is sent directly.
-        $totalBytes = ($regularSet | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { (Get-Item -LiteralPath $_).Length } | Measure-Object -Sum).Sum
+        $totalBytes = ($regularSet | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | ForEach-Object { (Get-Item -LiteralPath $_).Length } | Measure-Object -Sum).Sum
         if (-not $totalBytes) { $totalBytes = 0 }
         if ($totalBytes -gt $MaxAttachmentBytes) {
             # Pick a unit that doesn't round small values to "0 MB"
@@ -2134,7 +2190,9 @@ function Send-RjRbReportEmail {
                 return
             }
             catch {
-                throw "Failed to send email report: $($_.Exception.Message). $sizeLimitHint"
+                # The recursive call already appends the size hint when its failure
+                # looks like a size problem.
+                throw "Failed to send email report: $($_.Exception.Message)"
             }
         }
     }
@@ -2148,9 +2206,14 @@ function Send-RjRbReportEmail {
     $emailAttachments = @()
     $validatedAttachments = @()
     foreach ($file in $Attachments) {
-        if (Test-Path $file) {
+        # -LiteralPath: '[' and ']' are legal in file names but wildcards for -Path, so
+        # 'Devices [Contoso].csv' was reported missing and silently left out.
+        if (-not [string]::IsNullOrWhiteSpace($file) -and (Test-Path -LiteralPath $file -PathType Leaf)) {
             try {
-                $contentBytes = [IO.File]::ReadAllBytes($file)
+                # .NET resolves a relative path against the process directory, not
+                # against the PowerShell location the caller sees.
+                $filePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($file)
+                $contentBytes = [IO.File]::ReadAllBytes($filePath)
                 $content = [Convert]::ToBase64String($contentBytes)
                 $mimeType = Get-RjRbMimeTypeFromExtension -FilePath $file
                 $emailAttachments += @{
@@ -2332,6 +2395,12 @@ function Send-RjRbReportEmail {
     $successfulSends = 0
     $failedSends = 0
     $failedRecipients = @()
+    $lastSendError = $null
+    $lastErrorIsSize = $false
+    # While a retry with the fallback set is still possible, a failed recipient is only
+    # logged and its error is held back; Write-Error follows once the failure is final,
+    # so a successful retry leaves no error records behind.
+    $deferredSendErrors = @()
 
     foreach ($recipient in $emailRecipients) {
         try {
@@ -2377,8 +2446,20 @@ function Send-RjRbReportEmail {
         catch {
             $failedSends++
             $failedRecipients += $recipient
-            Write-RjRbLog -Message "Failed to send email to ${recipient}: $($_.Exception.Message)" -Verbose
-            Write-Error "Failed to send email to ${recipient}: $($_.Exception.Message)" -ErrorAction Continue
+            # The error Graph sent (such as ErrorInvalidUser for an unknown sender) is added to the text. Whether the
+            # failure is a size problem is still decided by the exception message, plus a Graph error code naming
+            # the size; the added message text never counts, so "exceeds the maximum length" of some property
+            # cannot bring up the attachment size hint.
+            $graphErrorDetail = getRjRbGraphErrorDetail $_
+            $lastErrorIsSize = ($_.Exception.Message -match $sizeErrorPattern) -or ($graphErrorDetail -and $graphErrorDetail.Code -match '(?i)SizeExceeded|TooLarge')
+            $lastSendError = addRjRbGraphErrorDetail $_.Exception.Message $graphErrorDetail
+            Write-RjRbLog -Message "Failed to send email to ${recipient}: $lastSendError" -Verbose
+            if ($hasFallback) {
+                $deferredSendErrors += "Failed to send email to ${recipient}: $lastSendError"
+            }
+            else {
+                Write-Error "Failed to send email to ${recipient}: $lastSendError" -ErrorAction Continue
+            }
         }
     }
 
@@ -2398,12 +2479,23 @@ function Send-RjRbReportEmail {
                     return
                 }
                 catch {
-                    throw "Failed to send email report (retry with the reduced attachment set also failed): $($_.Exception.Message). $sizeLimitHint"
+                    # The retry's own message already carries the size hint when its
+                    # failure looks like a size problem; add it once for the first attempt.
+                    $retryError = $_.Exception.Message
+                    $retryFailure = "Failed to send email report (retry with the reduced attachment set also failed): $retryError (first attempt with all attachments: $lastSendError)"
+                    if ($lastErrorIsSize -and -not $retryError.Contains($sizeLimitHint)) { $retryFailure += " $sizeLimitHint" }
+                    throw $retryFailure
                 }
             }
-            throw "Failed to send email to all recipients: $failedList"
+            $allFailedMessage = "Failed to send email to all recipients: $failedList. Last error: $lastSendError"
+            if ($lastErrorIsSize) { $allFailedMessage += " $sizeLimitHint" }
+            throw $allFailedMessage
         }
         else {
+            # Partial failure: no retry follows, so the held-back errors are final now.
+            foreach ($deferredSendError in $deferredSendErrors) {
+                Write-Error $deferredSendError -ErrorAction Continue
+            }
             Write-RjRbForcedWarning -Message "Some emails failed to send. Failed recipients: $failedList"
         }
     }
