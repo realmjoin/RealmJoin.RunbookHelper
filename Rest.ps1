@@ -741,6 +741,76 @@ function Get-RjRbGraphError {
     }
 }
 
+function Write-RjRbTerminatingError {
+    <#
+        .SYNOPSIS
+        Writes the reason of an unhandled terminating error to the error stream.
+
+        .DESCRIPTION
+        The RealmJoin API returns the job streams to its caller, not the job exception. Because this module sets
+        $ErrorActionPreference to Stop, the reason of a throw or of a failed call without try/catch would only be in
+        the exception. Call this function in a trap block directly after param() of the runbook; the trap has to stand
+        in the runbook, because a module cannot set one for the script that calls it. The 'break' after the call ends
+        the job with the original error, so job status and exception do not change.
+
+        The text is the exception message. For a failed Microsoft Graph call the error code and message Graph sent are
+        added instead of the whole HTTP response (see Get-RjRbGraphError); for other errors the error details are
+        added, cut at 500 characters. Nothing is written when one of the last errors is a Write-Error with the same
+        text, so Write-Error "..." -ErrorAction Continue followed by throw "..." shows the reason once.
+
+        The function never throws, so it cannot replace the original error.
+
+        .PARAMETER ErrorRecord
+        The error that fired the trap ($_ in the trap block).
+
+        .EXAMPLE
+        trap { Write-RjRbTerminatingError $_; break }
+    #>
+    param(
+        [Parameter(Mandatory = $true, Position = 0)]
+        [AllowNull()]
+        [object]$ErrorRecord
+    )
+
+    # Copied first: every error handled below would move the entries of $Error
+    $recentErrors = @($Global:Error | Select-Object -First 6)
+    $reason = ''
+    try {
+        $message = ''
+        $details = ''
+        if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) {
+            $message = [string]$ErrorRecord.Exception.Message
+            if ($ErrorRecord.ErrorDetails) { $details = ([string]$ErrorRecord.ErrorDetails.Message -replace '\s+', ' ').Trim() }
+        }
+        elseif ($ErrorRecord -is [Exception]) { $message = [string]$ErrorRecord.Message }
+
+        $graphError = Get-RjRbGraphError $ErrorRecord
+        $reason = [string]$graphError.Text
+        # Invoke-MgGraphRequest puts the whole HTTP response (request line, headers, body) into the error details:
+        # without an error from Graph in it, there is nothing in the dump a caller should read
+        $isHttpDump = $details -match '^[A-Z]+ https?://\S+ HTTP/\d'
+        if (-not $graphError.Code -and -not $graphError.Message -and $details -and -not $isHttpDump -and -not $reason.Contains($details)) {
+            if ($details.Length -gt 500) { $details = $details.Substring(0, 497) + '...' }
+            $reason = "$reason $details".Trim()
+        }
+
+        # $Error[0] is the error that fired the trap; only the errors before it count as already written. $Error can
+        # also hold plain exceptions, which have no Exception property.
+        foreach ($recentError in ($recentErrors | Select-Object -Skip 1)) {
+            if ($recentError -isnot [System.Management.Automation.ErrorRecord] -or [object]::ReferenceEquals($recentError, $ErrorRecord)) { continue }
+            if ($recentError.Exception -isnot [Microsoft.PowerShell.Commands.WriteErrorException]) { continue }
+            if ($recentError.Exception.Message -ceq $message -or $recentError.Exception.Message -ceq $reason) { return }
+        }
+    }
+    catch {
+        # Reading the error must never replace it; whatever was read so far is written
+        $null = $_
+    }
+
+    if ([string]::IsNullOrWhiteSpace($reason)) { $reason = 'The runbook ended with an error that has no message.' }
+    Write-Error -Message $reason -ErrorAction Continue
+}
+
 function Get-RjRbGraphPagedResult {
     <#
         .SYNOPSIS

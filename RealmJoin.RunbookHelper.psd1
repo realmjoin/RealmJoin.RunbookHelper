@@ -18,7 +18,7 @@
         'Connect-RjRbAzAccount', 'Connect-RjRbAzureAD', 'Get-RjRbAzureADTenantDetail', 'Connect-RjRbExchangeOnline',
         'Connect-RjRbGraph', 'Connect-RjRbDefenderATP', 'Send-RjRbReportEmail',
         'ConvertFrom-RjRbMarkdownToHtml', 'Get-RjRbReportEmailBody', 'Resolve-RjRbImageSource',
-        'Get-RjRbBrandingMailParams', 'Invoke-RjRbGraphBatch', 'Get-RjRbGraphPagedResult', 'Get-RjRbGraphError',
+        'Get-RjRbBrandingMailParams', 'Invoke-RjRbGraphBatch', 'Get-RjRbGraphPagedResult', 'Get-RjRbGraphError', 'Write-RjRbTerminatingError',
         'Publish-RjRbFilesToStorageContainer', 'Export-RjRbXlsx',
         'Publish-RjRbKeyVaultSecret', 'Publish-RjRbKeyVaultKey', 'Publish-RjRbKeyVaultCertificate',
         'Get-RjRbPrivilegedAccountReason', 'Assert-RjRbPrivilegedOperator'
